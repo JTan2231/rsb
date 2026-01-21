@@ -4,5 +4,6 @@ pub mod cli;
 pub mod compile;
 pub mod error;
 pub mod metadata;
+pub mod verify;
 
 pub use error::{BundlerError, Result};

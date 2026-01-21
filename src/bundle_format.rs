@@ -24,9 +24,7 @@ impl Encoding {
         match raw {
             "utf-8" => Ok(Encoding::Utf8),
             "base64" => Ok(Encoding::Base64),
-            other => Err(BundlerError::Parse(format!(
-                "unknown encoding: {other}"
-            ))),
+            other => Err(BundlerError::Parse(format!("unknown encoding: {other}"))),
         }
     }
 }

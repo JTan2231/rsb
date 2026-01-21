@@ -1,5 +1,5 @@
 use bundler::cli::{Cli, Commands};
-use bundler::{bundle, compile, Result};
+use bundler::{Result, bundle, compile, verify};
 use clap::Parser;
 
 fn main() {
@@ -14,5 +14,6 @@ fn run() -> Result<()> {
     match cli.command {
         Commands::Bundle(args) => bundle::run(&args),
         Commands::Compile(args) => compile::run(&args),
+        Commands::Verify(args) => verify::run(&args),
     }
 }

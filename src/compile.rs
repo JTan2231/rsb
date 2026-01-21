@@ -1,9 +1,10 @@
-use crate::bundle_format::{read_bundle, Bundle};
+use crate::bundle_format::{Bundle, read_bundle};
 use crate::cli::{CompileArgs, Profile};
 use crate::error::{BundlerError, Result};
 use crate::metadata::{BundleMeta, WorkspaceMetadata};
-use cargo_metadata::diagnostic::DiagnosticLevel;
 use cargo_metadata::Message;
+use cargo_metadata::camino::Utf8PathBuf;
+use cargo_metadata::diagnostic::DiagnosticLevel;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -57,7 +58,7 @@ pub fn run(args: &CompileArgs) -> Result<()> {
         let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let rendered = render_compiler_messages(&output.stdout);
         if !rendered.is_empty() {
-            stderr.push_str("\n");
+            stderr.push('\n');
             stderr.push_str(&rendered);
         }
         return Err(BundlerError::CommandFailure {
@@ -67,8 +68,8 @@ pub fn run(args: &CompileArgs) -> Result<()> {
         });
     }
 
-    let executable = find_executable(&output.stdout, &meta)?;
-    fs::copy(&executable, &args.out)?;
+    let artifact = find_output_artifact(&output.stdout, &meta)?;
+    fs::copy(&artifact, &args.out)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -107,12 +108,11 @@ fn write_manifest_and_sources(
     let package_root = workspace_root.join(PathBuf::from(&meta.package_root_rel_path));
     let target_src_path = package_root.join(PathBuf::from(&meta.target_src_rel_path));
     write_section_to_path(bundle.require("Cargo.toml")?, &manifest_path)?;
-    if let Some(workspace) = workspace {
-        if let Some(root_manifest) = workspace.workspace_manifest.as_ref() {
-            if meta.manifest_rel_path != "Cargo.toml" {
-                write_bytes(&workspace_root.join("Cargo.toml"), root_manifest.as_bytes())?;
-            }
-        }
+    if let Some(root_manifest) =
+        workspace.and_then(|workspace| workspace.workspace_manifest.as_ref())
+        && meta.manifest_rel_path != "Cargo.toml"
+    {
+        write_bytes(&workspace_root.join("Cargo.toml"), root_manifest.as_bytes())?;
     }
     if let Some(lock) = bundle.get("Cargo.lock") {
         let lock_path = if let Some(workspace) = workspace {
@@ -129,6 +129,10 @@ fn write_manifest_and_sources(
         write_section_to_path(lock, &lock_path)?;
     }
     write_expanded_to_path(bundle.require("src.expanded.rs")?, &target_src_path)?;
+    if let Some(lib_src_rel_path) = meta.lib_target_src_rel_path.as_ref() {
+        let lib_src_path = package_root.join(PathBuf::from(lib_src_rel_path));
+        write_expanded_to_path(bundle.require("lib.expanded.rs")?, &lib_src_path)?;
+    }
     if let Some(build_rs) = bundle.get("build.rs") {
         write_section_to_path(build_rs, &package_root.join("build.rs"))?;
     }
@@ -143,9 +147,7 @@ fn write_manifest_and_sources(
             }
             let section = bundle
                 .get(&member.expanded_section)
-                .ok_or_else(|| {
-                    BundlerError::MissingSection(member.expanded_section.clone())
-                })?;
+                .ok_or_else(|| BundlerError::MissingSection(member.expanded_section.clone()))?;
             write_expanded_to_path(section, &member_src)?;
         }
     }
@@ -163,20 +165,118 @@ fn write_expanded_to_path(section: &crate::bundle_format::Section, path: &Path) 
     write_bytes(path, &prepared)
 }
 
+// Normalize expanded output so it can be recompiled on nightly toolchains.
 fn prepare_expanded_source(bytes: &[u8]) -> Vec<u8> {
-    let mut content = String::from_utf8_lossy(bytes).to_string();
+    let content = String::from_utf8_lossy(bytes).to_string();
+    let mut cleaned = String::new();
+    let mut skip_helper = false;
+    for line in content.lines() {
+        if skip_helper {
+            if line.contains(']') {
+                skip_helper = false;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#[") {
+            let name = trimmed
+                .trim_start_matches("#[")
+                .split(['(', ']', ' '])
+                .next()
+                .unwrap_or("");
+            if is_helper_attribute_name(name) {
+                if !trimmed.contains(']') {
+                    skip_helper = true;
+                }
+                continue;
+            }
+        }
+        let mut line = line.to_string();
+        if line.contains("Self::") && line.contains("ref mut ") {
+            line = line.replace("ref mut ", "");
+        }
+        if line.contains("::clap_builder::") && !line.contains("\"::clap_builder::\"") {
+            line = line.replace("::clap_builder::", "::clap::");
+        }
+        cleaned.push_str(&line);
+        cleaned.push('\n');
+    }
+    let mut content = cleaned;
     let mut prefix = String::new();
-    if !content.contains("#![allow(internal_features)]") {
+    if !has_crate_line(&content, "#![allow(internal_features)]") {
         prefix.push_str("#![allow(internal_features)]\n");
     }
-    if !content.contains("#![feature(print_internals)]") {
+    if !has_crate_line(&content, "#![feature(print_internals)]") {
         prefix.push_str("#![feature(print_internals)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(coverage_attribute)]") {
+        prefix.push_str("#![feature(coverage_attribute)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(structural_match)]") {
+        prefix.push_str("#![feature(structural_match)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(core_intrinsics)]") {
+        prefix.push_str("#![feature(core_intrinsics)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(derive_eq)]") {
+        prefix.push_str("#![feature(derive_eq)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(fmt_helpers_for_derive)]") {
+        prefix.push_str("#![feature(fmt_helpers_for_derive)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(hint_must_use)]") {
+        prefix.push_str("#![feature(hint_must_use)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(liballoc_internals)]") {
+        prefix.push_str("#![feature(liballoc_internals)]\n");
     }
     if !prefix.is_empty() {
         prefix.push_str(&content);
         content = prefix;
     }
+    if content.contains("::alloc::") && !has_crate_line(&content, "extern crate alloc;") {
+        content = insert_after_crate_attributes(&content, "extern crate alloc;\n");
+    }
     content.into_bytes()
+}
+
+fn has_crate_line(content: &str, needle: &str) -> bool {
+    content.lines().take(64).any(|line| line.trim() == needle)
+}
+
+fn insert_after_crate_attributes(content: &str, insert: &str) -> String {
+    let mut result = String::new();
+    let mut inserted = false;
+    for line in content.lines() {
+        if !inserted && !line.trim_start().starts_with("#![") {
+            result.push_str(insert);
+            inserted = true;
+        }
+        result.push_str(line);
+        result.push('\n');
+    }
+    if !inserted {
+        result.push_str(insert);
+    }
+    result
+}
+
+fn is_helper_attribute_name(name: &str) -> bool {
+    matches!(
+        name,
+        "arg"
+            | "backtrace"
+            | "clap"
+            | "command"
+            | "error"
+            | "flatten"
+            | "from"
+            | "group"
+            | "serde"
+            | "source"
+            | "subcommand"
+            | "value_enum"
+    )
 }
 
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -193,9 +293,7 @@ fn target_flags(meta: &BundleMeta) -> Result<Vec<String>> {
         "example" => Ok(vec!["--example".to_string(), meta.target_name.clone()]),
         "test" => Ok(vec!["--test".to_string(), meta.target_name.clone()]),
         "bench" => Ok(vec!["--bench".to_string(), meta.target_name.clone()]),
-        "lib" => Err(BundlerError::Parse(
-            "compile expects a binary target; lib bundles are not yet supported".to_string(),
-        )),
+        "lib" => Ok(vec!["--lib".to_string()]),
         other => Err(BundlerError::Parse(format!(
             "unsupported target kind: {other}"
         ))),
@@ -226,16 +324,25 @@ fn append_profile(cmd: &mut Command, profile: Profile) {
     }
 }
 
-fn find_executable(stdout: &[u8], meta: &BundleMeta) -> Result<PathBuf> {
-    let mut executable = None;
+fn find_output_artifact(stdout: &[u8], meta: &BundleMeta) -> Result<PathBuf> {
+    let mut output = None;
+    let target_kind = meta.target_kind.as_str();
     for message in Message::parse_stream(Cursor::new(stdout)) {
         match message {
             Ok(Message::CompilerArtifact(artifact)) => {
                 if artifact.target.name == meta.target_name
-                    && artifact.target.kind.iter().any(|kind| kind == "bin")
+                    && artifact.target.kind.iter().any(|kind| kind == target_kind)
                 {
-                    if let Some(path) = artifact.executable {
-                        executable = Some(path.into_std_path_buf());
+                    match meta.target_kind.as_str() {
+                        "bin" | "example" | "test" | "bench" => {
+                            if let Some(path) = artifact.executable {
+                                output = Some(path.into_std_path_buf());
+                            }
+                        }
+                        "lib" => {
+                            output = select_library_artifact(&artifact.filenames);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -243,26 +350,55 @@ fn find_executable(stdout: &[u8], meta: &BundleMeta) -> Result<PathBuf> {
             Err(err) => {
                 return Err(BundlerError::Parse(format!(
                     "failed to parse cargo JSON: {err}"
-                )))
+                )));
             }
         }
     }
-    executable.ok_or_else(|| {
-        BundlerError::Parse("unable to locate built executable".to_string())
+    output.ok_or_else(|| {
+        BundlerError::Parse(format!(
+            "unable to locate built {} artifact",
+            meta.target_kind
+        ))
     })
+}
+
+fn select_library_artifact(filenames: &[Utf8PathBuf]) -> Option<PathBuf> {
+    let mut rlib = None;
+    let mut staticlib = None;
+    let mut dylib = None;
+    let mut other = None;
+    for filename in filenames {
+        let path = filename.as_std_path();
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        match ext {
+            "rlib" => rlib = Some(path.to_path_buf()),
+            "a" => staticlib = Some(path.to_path_buf()),
+            "so" | "dylib" | "dll" => dylib = Some(path.to_path_buf()),
+            "rmeta" | "pdb" | "dSYM" => {}
+            _ => {
+                if other.is_none() {
+                    other = Some(path.to_path_buf());
+                }
+            }
+        }
+    }
+    rlib.or(staticlib).or(dylib).or(other)
 }
 
 fn render_compiler_messages(stdout: &[u8]) -> String {
     let mut rendered = String::new();
     for message in Message::parse_stream(Cursor::new(stdout)) {
-        if let Ok(Message::CompilerMessage(message)) = message {
-            if message.message.level == DiagnosticLevel::Error {
-                if let Some(text) = message.message.rendered {
-                    rendered.push_str(&text);
-                } else {
-                    rendered.push_str(&message.message.message);
-                    rendered.push('\n');
-                }
+        if let Ok(Message::CompilerMessage(message)) = message
+            && message.message.level == DiagnosticLevel::Error
+        {
+            if let Some(text) = message.message.rendered {
+                rendered.push_str(&text);
+            } else {
+                rendered.push_str(&message.message.message);
+                rendered.push('\n');
             }
         }
     }

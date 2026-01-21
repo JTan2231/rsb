@@ -1,4 +1,4 @@
-use crate::bundle_format::{read_bundle, write_bundle, Bundle, Section};
+use crate::bundle_format::{Bundle, Section, read_bundle, write_bundle};
 use crate::cli::{BundleArgs, Profile, TargetRequest};
 use crate::error::{BundlerError, Result};
 use crate::metadata::{BuildScriptOutput, BundleMeta, WorkspaceMember, WorkspaceMetadata};
@@ -7,12 +7,13 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// v1 decision: compile always re-runs build.rs; build-script.json is for diagnostics only,
 /// and OUT_DIR artifacts are not bundled.
-const BUILD_SCRIPT_DECISION: &str = "compile re-runs build.rs; build-script.json is diagnostic; OUT_DIR artifacts are not bundled";
+const BUILD_SCRIPT_DECISION: &str =
+    "compile re-runs build.rs; build-script.json is diagnostic; OUT_DIR artifacts are not bundled";
 
 pub fn run(args: &BundleArgs) -> Result<()> {
     if args.all_features && args.no_default_features {
@@ -37,22 +38,46 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         .to_path_buf();
     let manifest_rel_path = relative_path(&workspace_root, &manifest_path_std)?;
     let package_root_rel_path = relative_path(&workspace_root, &package_root)?;
-    let target_src_rel_path =
-        relative_path(&package_root, target.src_path.as_std_path())?;
+    let target_src_rel_path = relative_path(&package_root, target.src_path.as_std_path())?;
+    let target_kind = target_kind_string(target);
+    let lib_target = if target_kind != "lib" {
+        find_lib_target(package)
+    } else {
+        None
+    };
+    let lib_target_name = lib_target.map(|target| target.name.clone());
+    let lib_target_src_rel_path = match lib_target {
+        Some(lib_target) => Some(relative_path(
+            &package_root,
+            lib_target.src_path.as_std_path(),
+        )?),
+        None => None,
+    };
 
     let expanded = run_cargo_rustc_expanded(
         &workdir,
         manifest_path.as_deref(),
         args,
         package.name.as_str(),
-        &target,
+        target,
     )?;
+    let lib_expanded = if let Some(lib_target) = lib_target {
+        Some(run_cargo_rustc_expanded(
+            &workdir,
+            manifest_path.as_deref(),
+            args,
+            package.name.as_str(),
+            lib_target,
+        )?)
+    } else {
+        None
+    };
     let (build_script_outputs, build_script_used) = capture_build_script_outputs(
         &workdir,
         manifest_path.as_deref(),
         args,
         package.name.as_str(),
-        &target,
+        target,
         &package.id.repr,
     )?;
 
@@ -68,7 +93,16 @@ pub fn run(args: &BundleArgs) -> Result<()> {
     let lock_contents = fs::read(&lock_path).ok();
     let build_rs_path = package_root.join("build.rs");
     let build_rs_contents = fs::read(&build_rs_path).ok();
-    let diagnostics = expanded.stderr;
+    let mut diagnostics = expanded.stderr;
+    if let Some(lib_expanded) = lib_expanded.as_ref()
+        && !lib_expanded.stderr.is_empty()
+    {
+        if !diagnostics.is_empty() {
+            diagnostics.push('\n');
+        }
+        diagnostics.push_str("lib expansion:\n");
+        diagnostics.push_str(&lib_expanded.stderr);
+    }
 
     let features = parse_features(args.features.as_deref());
     let meta = BundleMeta {
@@ -84,13 +118,15 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         all_features: args.all_features,
         no_default_features: args.no_default_features,
         package: package.name.clone(),
-        target_kind: target_kind_string(&target),
+        target_kind,
         target_name: target.name.clone(),
         edition: package.edition.to_string(),
         workspace_root: workspace_root.to_string_lossy().to_string(),
         manifest_rel_path,
         package_root_rel_path,
         target_src_rel_path,
+        lib_target_name,
+        lib_target_src_rel_path,
         build_rs_present: build_rs_contents.is_some(),
         build_rs_used: build_script_used,
         build_script_outputs_present: !build_script_outputs.is_empty(),
@@ -106,6 +142,9 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         sections.push(Section::utf8("Cargo.lock", lock_contents));
     }
     sections.push(Section::utf8("src.expanded.rs", expanded.stdout));
+    if let Some(lib_expanded) = lib_expanded {
+        sections.push(Section::utf8("lib.expanded.rs", lib_expanded.stdout));
+    }
     if let Some(build_rs) = build_rs_contents {
         sections.push(Section::utf8("build.rs", build_rs));
     }
@@ -179,10 +218,7 @@ fn resolve_package<'a>(metadata: &'a Metadata, name: Option<&str>) -> Result<&'a
     ))
 }
 
-fn resolve_target<'a>(
-    package: &'a Package,
-    request: Option<&TargetRequest>,
-) -> Result<&'a Target> {
+fn resolve_target<'a>(package: &'a Package, request: Option<&TargetRequest>) -> Result<&'a Target> {
     let matches_kind = |target: &&Target, kind: &str| target.kind.iter().any(|k| k == kind);
     match request {
         Some(TargetRequest::Bin(name)) => package
@@ -211,21 +247,54 @@ fn resolve_target<'a>(
             .find(|target| matches_kind(target, "bench") && target.name == *name)
             .ok_or_else(|| BundlerError::Parse(format!("bench target not found: {name}"))),
         None => {
-            let candidates: Vec<&Target> = package
+            let bins: Vec<&Target> = package
                 .targets
                 .iter()
-                .filter(|target| matches_kind(target, "bin") || matches_kind(target, "lib"))
+                .filter(|target| matches_kind(target, "bin"))
                 .collect();
-            if candidates.len() == 1 {
-                Ok(candidates[0])
-            } else {
-                Err(BundlerError::Parse(
-                    "multiple targets found; specify --bin/--lib/--example/--test/--bench"
-                        .to_string(),
-                ))
+            let libs: Vec<&Target> = package
+                .targets
+                .iter()
+                .filter(|target| matches_kind(target, "lib"))
+                .collect();
+            if let Some(default_run) = package.default_run.as_deref() {
+                if let Some(target) = bins.iter().find(|target| target.name == default_run) {
+                    return Ok(*target);
+                }
+                return Err(BundlerError::Parse(format!(
+                    "default-run target not found: {default_run}"
+                )));
             }
+            if bins.len() == 1 {
+                return Ok(bins[0]);
+            }
+            if bins.len() > 1 {
+                return Err(BundlerError::Parse(
+                    "multiple bin targets found; specify --bin".to_string(),
+                ));
+            }
+            if libs.len() == 1 {
+                return Ok(libs[0]);
+            }
+            if libs.is_empty() {
+                return Err(BundlerError::Parse(
+                    "no bundle targets found; specify --bin/--lib/--example/--test/--bench"
+                        .to_string(),
+                ));
+            }
+            Err(BundlerError::Parse(
+                "multiple lib targets found; specify --lib".to_string(),
+            ))
         }
     }
+}
+
+fn find_lib_target(package: &Package) -> Option<&Target> {
+    let matches_kind = |target: &&Target, kind: &str| target.kind.iter().any(|k| k == kind);
+    package
+        .targets
+        .iter()
+        .find(|target| matches_kind(target, "lib"))
 }
 
 fn run_cargo_rustc_expanded(
@@ -242,7 +311,12 @@ fn run_cargo_rustc_expanded(
     cmd.arg("--package");
     cmd.arg(package_name);
     append_target_flags(&mut cmd, target)?;
-    append_feature_flags(&mut cmd, args.features.as_deref(), args.all_features, args.no_default_features);
+    append_feature_flags(
+        &mut cmd,
+        args.features.as_deref(),
+        args.all_features,
+        args.no_default_features,
+    );
     append_profile_flag(&mut cmd, args.profile.as_deref())?;
     if let Some(target) = args.target.as_deref() {
         cmd.arg("--target");
@@ -285,7 +359,12 @@ fn capture_build_script_outputs(
     cmd.arg("--package");
     cmd.arg(package_name);
     append_target_flags(&mut cmd, target)?;
-    append_feature_flags(&mut cmd, args.features.as_deref(), args.all_features, args.no_default_features);
+    append_feature_flags(
+        &mut cmd,
+        args.features.as_deref(),
+        args.all_features,
+        args.no_default_features,
+    );
     append_profile_flag(&mut cmd, args.profile.as_deref())?;
     if let Some(target) = args.target.as_deref() {
         cmd.arg("--target");
@@ -334,7 +413,7 @@ fn capture_build_script_outputs(
             Err(err) => {
                 return Err(BundlerError::Parse(format!(
                     "failed to parse cargo JSON: {err}"
-                )))
+                )));
             }
         }
     }
@@ -408,9 +487,13 @@ fn bundle_workspace_members(
     Ok((workspace_meta, sections))
 }
 
-fn default_member_target<'a>(package: &'a Package) -> Result<&'a Target> {
+fn default_member_target(package: &Package) -> Result<&Target> {
     let matches_kind = |target: &&Target, kind: &str| target.kind.iter().any(|k| k == kind);
-    if let Some(lib) = package.targets.iter().find(|target| matches_kind(target, "lib")) {
+    if let Some(lib) = package
+        .targets
+        .iter()
+        .find(|target| matches_kind(target, "lib"))
+    {
         return Ok(lib);
     }
     package
@@ -444,7 +527,7 @@ fn append_target_flags(cmd: &mut Command, target: &Target) -> Result<()> {
         other => {
             return Err(BundlerError::Parse(format!(
                 "unsupported target kind: {other}"
-            )))
+            )));
         }
     }
     Ok(())
@@ -491,7 +574,10 @@ fn parse_features(raw: Option<&str>) -> Vec<String> {
 }
 
 fn rustc_version() -> Result<String> {
-    let output = Command::new("rustc").arg("+nightly").arg("--version").output()?;
+    let output = Command::new("rustc")
+        .arg("+nightly")
+        .arg("--version")
+        .output()?;
     if !output.status.success() {
         return Err(BundlerError::CommandFailure {
             command: "rustc +nightly --version".to_string(),
@@ -503,7 +589,10 @@ fn rustc_version() -> Result<String> {
 }
 
 fn cargo_version() -> Result<String> {
-    let output = Command::new("cargo").arg("+nightly").arg("--version").output()?;
+    let output = Command::new("cargo")
+        .arg("+nightly")
+        .arg("--version")
+        .output()?;
     if !output.status.success() {
         return Err(BundlerError::CommandFailure {
             command: "cargo +nightly --version".to_string(),

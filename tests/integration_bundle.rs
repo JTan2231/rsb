@@ -47,9 +47,16 @@ edition = "2021"
 "#,
     );
     write_file(
+        &root.join("src/lib.rs"),
+        r#"pub fn message() -> &'static str {
+    "hello"
+}
+"#,
+    );
+    write_file(
         &root.join("src/main.rs"),
         r#"fn main() {
-    println!("hello");
+    println!("{}", hello::message());
 }
 "#,
     );
@@ -177,4 +184,64 @@ util = { path = "../util" }
     let output = Command::new(&out_path).output().unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "workspace");
+}
+
+#[test]
+fn bundle_and_compile_lib_only() {
+    if !nightly_available() {
+        eprintln!("skipping: rustc +nightly not available");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        &root.join("Cargo.toml"),
+        r#"[package]
+name = "libonly"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(
+        &root.join("src/lib.rs"),
+        r#"pub fn value() -> i32 {
+    42
+}
+"#,
+    );
+
+    let bundle_path = root.join("bundle.rsb");
+    let args = BundleArgs {
+        path: Some(root.to_path_buf()),
+        package: None,
+        bin: None,
+        lib: false,
+        example: None,
+        test: None,
+        bench: None,
+        features: None,
+        all_features: false,
+        no_default_features: false,
+        profile: None,
+        target: None,
+        workspace: false,
+        out: bundle_path.clone(),
+    };
+    bundle::run(&args).unwrap();
+
+    let out_path = root.join("libonly.rlib");
+    let compile_args = CompileArgs {
+        bundle_file: bundle_path,
+        out: out_path.clone(),
+        target: None,
+        profile: None,
+        features: None,
+        locked: false,
+        frozen: false,
+        keep_temp: false,
+    };
+    compile::run(&compile_args).unwrap();
+
+    let metadata = fs::metadata(out_path).unwrap();
+    assert!(metadata.len() > 0);
 }

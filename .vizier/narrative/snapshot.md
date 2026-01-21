@@ -13,3 +13,4 @@
 - Decision: build.rs is always re-run during compile and `build-script.json` is diagnostic only; OUT_DIR artifacts are not bundled, so bundles remain sensitive to build-script side effects and external inputs (`DECISIONS.md`).
 - Workspace bundling is scoped to members under the workspace root and reconstructs enough layout to compile without the original tree; acceptance: workspace bundles compile as long as dependencies are available or cached.
 - Constraints: nightly toolchain required for expanded output; non-doc comments are dropped by expansion; offline builds are not guaranteed unless dependencies are cached (`SPEC.md`).
+- Process: behavior changes should come with test updates where applicable and be validated via `bun scripts/ci.ts`.

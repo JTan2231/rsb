@@ -20,6 +20,8 @@ pub enum BundlerError {
         status: Option<i32>,
         stderr: String,
     },
+    #[error("verification failed:\n{0}")]
+    VerificationFailed(String),
     #[error(transparent)]
     CargoMetadata(#[from] cargo_metadata::Error),
 }

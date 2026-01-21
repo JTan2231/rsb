@@ -12,8 +12,10 @@ pub struct Cli {
 pub enum Commands {
     #[command(about = "Bundle a crate into a BUNDLE/1 file (requires nightly).")]
     Bundle(BundleArgs),
-    #[command(about = "Compile a bundle into a binary using Cargo.")]
+    #[command(about = "Compile a bundle into a binary or library using Cargo.")]
     Compile(CompileArgs),
+    #[command(about = "Verify a bundle against original sources (requires nightly).")]
+    Verify(VerifyArgs),
 }
 
 #[derive(Debug, Args, Clone)]
@@ -66,6 +68,16 @@ pub struct CompileArgs {
     pub frozen: bool,
     #[arg(long)]
     pub keep_temp: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct VerifyArgs {
+    #[arg(value_name = "BUNDLE_FILE")]
+    pub bundle_file: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    pub path: Option<PathBuf>,
+    #[arg(long)]
+    pub asm: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

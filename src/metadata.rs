@@ -19,6 +19,10 @@ pub struct BundleMeta {
     pub manifest_rel_path: String,
     pub package_root_rel_path: String,
     pub target_src_rel_path: String,
+    #[serde(default)]
+    pub lib_target_name: Option<String>,
+    #[serde(default)]
+    pub lib_target_src_rel_path: Option<String>,
     pub build_rs_present: bool,
     pub build_rs_used: bool,
     pub build_script_outputs_present: bool,
