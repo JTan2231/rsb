@@ -26,6 +26,18 @@ pub struct BundleMeta {
     pub build_rs_present: bool,
     pub build_rs_used: bool,
     pub build_script_outputs_present: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_policy: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

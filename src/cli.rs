@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -46,6 +46,12 @@ pub struct BundleArgs {
     pub target: Option<String>,
     #[arg(long)]
     pub workspace: bool,
+    #[arg(long)]
+    pub closed: bool,
+    #[arg(long, value_enum, default_value_t = PreflightPolicy::Fail)]
+    pub preflight: PreflightPolicy,
+    #[arg(long)]
+    pub ignore_preflight: bool,
     #[arg(long, default_value = "bundle.rsb")]
     pub out: PathBuf,
 }
@@ -67,6 +73,8 @@ pub struct CompileArgs {
     #[arg(long)]
     pub frozen: bool,
     #[arg(long)]
+    pub allow_network: bool,
+    #[arg(long)]
     pub keep_temp: bool,
 }
 
@@ -84,6 +92,23 @@ pub struct VerifyArgs {
 pub enum Profile {
     Debug,
     Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PreflightPolicy {
+    Fail,
+    Warn,
+    Off,
+}
+
+impl PreflightPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PreflightPolicy::Fail => "fail",
+            PreflightPolicy::Warn => "warn",
+            PreflightPolicy::Off => "off",
+        }
+    }
 }
 
 impl Profile {

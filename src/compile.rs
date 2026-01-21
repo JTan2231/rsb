@@ -2,6 +2,7 @@ use crate::bundle_format::{Bundle, read_bundle};
 use crate::cli::{CompileArgs, Profile};
 use crate::error::{BundlerError, Result};
 use crate::metadata::{BundleMeta, WorkspaceMetadata};
+use crate::preflight::{PreflightReport, summarize_preflight};
 use cargo_metadata::Message;
 use cargo_metadata::camino::Utf8PathBuf;
 use cargo_metadata::diagnostic::DiagnosticLevel;
@@ -9,7 +10,9 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tar::Archive;
 use tempfile::TempDir;
+use zstd::Decoder;
 
 pub fn run(args: &CompileArgs) -> Result<()> {
     let profile = Profile::parse(args.profile.as_deref())
@@ -18,11 +21,34 @@ pub fn run(args: &CompileArgs) -> Result<()> {
     bundle.validate_required()?;
     let meta = load_meta(&bundle)?;
     let workspace = load_workspace(&bundle)?;
+    let preflight = load_preflight(&bundle)?;
+
+    if meta.closed
+        && meta
+            .vendor_format
+            .as_deref()
+            .is_some_and(|format| format != "tar.zst")
+    {
+        return Err(BundlerError::Parse(format!(
+            "unsupported vendor format: {}",
+            meta.vendor_format.as_deref().unwrap_or_default()
+        )));
+    }
+
+    let closed_assets = if meta.closed {
+        Some(load_closed_assets(&bundle)?)
+    } else {
+        None
+    };
 
     let temp_dir = TempDir::new()?;
     let workspace_root = temp_dir.path();
 
     write_manifest_and_sources(workspace_root, &bundle, &meta, workspace.as_ref())?;
+    if let Some(assets) = closed_assets.as_ref() {
+        extract_vendor_tarball(&assets.vendor_tarball, workspace_root)?;
+        write_cargo_config(workspace_root, &assets.cargo_config)?;
+    }
 
     let target_flags = target_flags(&meta)?;
     let manifest_path = workspace_root.join(PathBuf::from(&meta.manifest_rel_path));
@@ -45,10 +71,14 @@ pub fn run(args: &CompileArgs) -> Result<()> {
         cmd.arg("--target");
         cmd.arg(&meta.target_triple);
     }
-    if args.locked {
+    let enforce_offline = meta.closed && !args.allow_network;
+    if enforce_offline {
+        cmd.env("CARGO_NET_OFFLINE", "true");
+    }
+    if args.locked || enforce_offline {
         cmd.arg("--locked");
     }
-    if args.frozen {
+    if args.frozen || enforce_offline {
         cmd.arg("--frozen");
     }
     cmd.current_dir(workspace_root);
@@ -60,6 +90,10 @@ pub fn run(args: &CompileArgs) -> Result<()> {
         if !rendered.is_empty() {
             stderr.push('\n');
             stderr.push_str(&rendered);
+        }
+        if let Some(preflight) = preflight.as_ref() {
+            stderr.push('\n');
+            stderr.push_str(&summarize_preflight(preflight));
         }
         return Err(BundlerError::CommandFailure {
             command: "cargo +nightly build".to_string(),
@@ -96,6 +130,28 @@ fn load_workspace(bundle: &Bundle) -> Result<Option<WorkspaceMetadata>> {
     };
     let json = section.decoded_string()?;
     Ok(Some(serde_json::from_str(&json)?))
+}
+
+fn load_preflight(bundle: &Bundle) -> Result<Option<PreflightReport>> {
+    let Some(section) = bundle.get("preflight.json") else {
+        return Ok(None);
+    };
+    let json = section.decoded_string()?;
+    Ok(Some(serde_json::from_str(&json)?))
+}
+
+struct ClosedAssets {
+    vendor_tarball: Vec<u8>,
+    cargo_config: String,
+}
+
+fn load_closed_assets(bundle: &Bundle) -> Result<ClosedAssets> {
+    let vendor = bundle.require("vendor.tar.zst")?.decoded_bytes()?;
+    let config = bundle.require("cargo-config.toml")?.decoded_string()?;
+    Ok(ClosedAssets {
+        vendor_tarball: vendor,
+        cargo_config: config,
+    })
 }
 
 fn write_manifest_and_sources(
@@ -152,6 +208,21 @@ fn write_manifest_and_sources(
         }
     }
     Ok(())
+}
+
+fn extract_vendor_tarball(bytes: &[u8], dest: &Path) -> Result<()> {
+    let decoder = Decoder::new(Cursor::new(bytes))?;
+    let mut archive = Archive::new(decoder);
+    archive
+        .unpack(dest)
+        .map_err(|err| BundlerError::Parse(format!("failed to unpack vendor tarball: {err}")))?;
+    Ok(())
+}
+
+fn write_cargo_config(workspace_root: &Path, config: &str) -> Result<()> {
+    let cargo_dir = workspace_root.join(".cargo");
+    fs::create_dir_all(&cargo_dir)?;
+    write_bytes(&cargo_dir.join("config.toml"), config.as_bytes())
 }
 
 fn write_section_to_path(section: &crate::bundle_format::Section, path: &Path) -> Result<()> {
@@ -223,6 +294,9 @@ fn prepare_expanded_source(bytes: &[u8]) -> Vec<u8> {
     }
     if !has_crate_line(&content, "#![feature(fmt_helpers_for_derive)]") {
         prefix.push_str("#![feature(fmt_helpers_for_derive)]\n");
+    }
+    if !has_crate_line(&content, "#![feature(stmt_expr_attributes)]") {
+        prefix.push_str("#![feature(stmt_expr_attributes)]\n");
     }
     if !has_crate_line(&content, "#![feature(hint_must_use)]") {
         prefix.push_str("#![feature(hint_must_use)]\n");

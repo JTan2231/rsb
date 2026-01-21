@@ -1,14 +1,19 @@
 use crate::bundle_format::{Bundle, Section, read_bundle, write_bundle};
-use crate::cli::{BundleArgs, Profile, TargetRequest};
+use crate::cli::{BundleArgs, PreflightPolicy, Profile, TargetRequest};
 use crate::error::{BundlerError, Result};
 use crate::metadata::{BuildScriptOutput, BundleMeta, WorkspaceMember, WorkspaceMetadata};
+use crate::preflight::{PreflightReport, evaluate as evaluate_preflight, format_preflight_failure};
 use cargo_metadata::{Message, Metadata, MetadataCommand, Package, Target};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tar::Builder;
+use tempfile::TempDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use zstd::Encoder;
 
 /// v1 decision: compile always re-runs build.rs; build-script.json is for diagnostics only,
 /// and OUT_DIR artifacts are not bundled.
@@ -21,6 +26,12 @@ pub fn run(args: &BundleArgs) -> Result<()> {
             "--all-features and --no-default-features are mutually exclusive".to_string(),
         ));
     }
+    if !args.closed && (args.ignore_preflight || args.preflight != PreflightPolicy::Fail) {
+        return Err(BundlerError::Parse(
+            "--preflight/--ignore-preflight requires --closed".to_string(),
+        ));
+    }
+    let preflight_policy = resolve_preflight_policy(args)?;
     let profile = Profile::parse(args.profile.as_deref())
         .map_err(|err| BundlerError::Parse(err.to_string()))?;
     let target_request = args
@@ -53,6 +64,10 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         )?),
         None => None,
     };
+    let target_triple = args
+        .target
+        .clone()
+        .unwrap_or_else(|| rustc_host_triple().unwrap_or_else(|_| "unknown".to_string()));
 
     let expanded = run_cargo_rustc_expanded(
         &workdir,
@@ -60,6 +75,7 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         args,
         package.name.as_str(),
         target,
+        &target_triple,
     )?;
     let lib_expanded = if let Some(lib_target) = lib_target {
         Some(run_cargo_rustc_expanded(
@@ -68,6 +84,7 @@ pub fn run(args: &BundleArgs) -> Result<()> {
             args,
             package.name.as_str(),
             lib_target,
+            &target_triple,
         )?)
     } else {
         None
@@ -78,16 +95,41 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         args,
         package.name.as_str(),
         target,
+        &target_triple,
         &package.id.repr,
     )?;
 
+    let mut closed_artifacts = None;
+    let mut preflight_policy_meta = None;
+    if args.closed {
+        let locked_metadata = load_locked_metadata(&workdir, Some(&manifest_path_std), args)?;
+        ensure_path_deps_within_workspace(&locked_metadata)?;
+        let vendor_snapshot = create_vendor_snapshot(Some(&manifest_path_std), args)?;
+        let report = evaluate_preflight(
+            preflight_policy,
+            &locked_metadata,
+            &workspace_root,
+            &build_script_outputs,
+        )?;
+        if preflight_policy == PreflightPolicy::Fail && report.has_missing() {
+            return Err(BundlerError::Parse(format_preflight_failure(&report)));
+        }
+        let preflight_report = if preflight_policy == PreflightPolicy::Fail {
+            None
+        } else {
+            Some(report)
+        };
+        closed_artifacts = Some(ClosedArtifacts {
+            vendor_tarball: vendor_snapshot.tarball,
+            vendor_digest: vendor_snapshot.digest,
+            cargo_config: vendor_snapshot.config,
+            preflight: preflight_report,
+        });
+        preflight_policy_meta = Some(preflight_policy.as_str().to_string());
+    }
+
     let toolchain = rustc_version()?;
     let cargo_version = cargo_version()?;
-    let target_triple = args
-        .target
-        .clone()
-        .unwrap_or_else(|| rustc_host_triple().unwrap_or_else(|_| "unknown".to_string()));
-
     let manifest_contents = fs::read(&manifest_path_std)?;
     let lock_path = workspace_root.join("Cargo.lock");
     let lock_contents = fs::read(&lock_path).ok();
@@ -112,7 +154,7 @@ pub fn run(args: &BundleArgs) -> Result<()> {
             .map_err(|err| BundlerError::Parse(err.to_string()))?,
         toolchain,
         cargo_version,
-        target_triple,
+        target_triple: target_triple.clone(),
         profile: profile.as_str().to_string(),
         features,
         all_features: args.all_features,
@@ -130,6 +172,12 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         build_rs_present: build_rs_contents.is_some(),
         build_rs_used: build_script_used,
         build_script_outputs_present: !build_script_outputs.is_empty(),
+        closed: closed_artifacts.is_some(),
+        vendor_format: closed_artifacts.as_ref().map(|_| "tar.zst".to_string()),
+        vendor_digest: closed_artifacts
+            .as_ref()
+            .map(|artifact| artifact.vendor_digest.clone()),
+        preflight_policy: preflight_policy_meta.clone(),
     };
 
     let mut sections = Vec::new();
@@ -158,6 +206,20 @@ pub fn run(args: &BundleArgs) -> Result<()> {
         sections.push(Section::utf8("diagnostics.txt", diagnostics));
     }
 
+    if let Some(closed) = closed_artifacts.as_ref() {
+        sections.push(Section::base64("vendor.tar.zst", &closed.vendor_tarball));
+        sections.push(Section::utf8(
+            "cargo-config.toml",
+            closed.cargo_config.as_bytes(),
+        ));
+        if let Some(preflight) = closed.preflight.as_ref() {
+            sections.push(Section::utf8(
+                "preflight.json",
+                serde_json::to_string_pretty(preflight)?,
+            ));
+        }
+    }
+
     if args.workspace {
         let (workspace_meta, workspace_sections) = bundle_workspace_members(
             &metadata,
@@ -165,6 +227,7 @@ pub fn run(args: &BundleArgs) -> Result<()> {
             manifest_path.as_deref(),
             args,
             package.id.repr.as_str(),
+            &target_triple,
         )?;
         sections.push(Section::utf8(
             "workspace.json",
@@ -303,6 +366,7 @@ fn run_cargo_rustc_expanded(
     args: &BundleArgs,
     package_name: &str,
     target: &Target,
+    target_triple: &str,
 ) -> Result<CommandOutput> {
     let mut cmd = Command::new("cargo");
     cmd.arg("+nightly");
@@ -318,10 +382,7 @@ fn run_cargo_rustc_expanded(
         args.no_default_features,
     );
     append_profile_flag(&mut cmd, args.profile.as_deref())?;
-    if let Some(target) = args.target.as_deref() {
-        cmd.arg("--target");
-        cmd.arg(target);
-    }
+    append_target_triple(&mut cmd, target_triple);
     if let Some(manifest_path) = manifest_path {
         cmd.arg("--manifest-path");
         cmd.arg(manifest_path);
@@ -349,6 +410,7 @@ fn capture_build_script_outputs(
     args: &BundleArgs,
     package_name: &str,
     target: &Target,
+    target_triple: &str,
     package_id: &str,
 ) -> Result<(Vec<BuildScriptOutput>, bool)> {
     let mut cmd = Command::new("cargo");
@@ -366,10 +428,7 @@ fn capture_build_script_outputs(
         args.no_default_features,
     );
     append_profile_flag(&mut cmd, args.profile.as_deref())?;
-    if let Some(target) = args.target.as_deref() {
-        cmd.arg("--target");
-        cmd.arg(target);
-    }
+    append_target_triple(&mut cmd, target_triple);
     if let Some(manifest_path) = manifest_path {
         cmd.arg("--manifest-path");
         cmd.arg(manifest_path);
@@ -426,6 +485,7 @@ fn bundle_workspace_members(
     manifest_path: Option<&Path>,
     args: &BundleArgs,
     target_package_id: &str,
+    target_triple: &str,
 ) -> Result<(WorkspaceMetadata, Vec<Section>)> {
     let workspace_root = metadata.workspace_root.clone().into_std_path_buf();
     // Workspace metadata carries manifests/build.rs inline so compile can reconstruct layout.
@@ -448,6 +508,7 @@ fn bundle_workspace_members(
             args,
             package.name.as_str(),
             member_target,
+            target_triple,
         )?;
         let section_name = format!("crate.{}.expanded.rs", package.name);
         sections.push(Section::utf8(&section_name, expanded.stdout));
@@ -562,6 +623,13 @@ fn append_profile_flag(cmd: &mut Command, profile: Option<&str>) -> Result<()> {
     }
 }
 
+fn append_target_triple(cmd: &mut Command, target_triple: &str) {
+    if !target_triple.is_empty() && target_triple != "unknown" {
+        cmd.arg("--target");
+        cmd.arg(target_triple);
+    }
+}
+
 fn parse_features(raw: Option<&str>) -> Vec<String> {
     raw.map(|value| {
         value
@@ -571,6 +639,168 @@ fn parse_features(raw: Option<&str>) -> Vec<String> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+struct ClosedArtifacts {
+    vendor_tarball: Vec<u8>,
+    vendor_digest: String,
+    cargo_config: String,
+    preflight: Option<PreflightReport>,
+}
+
+struct VendorSnapshot {
+    tarball: Vec<u8>,
+    digest: String,
+    config: String,
+}
+
+fn resolve_preflight_policy(args: &BundleArgs) -> Result<PreflightPolicy> {
+    if args.ignore_preflight {
+        if args.preflight != PreflightPolicy::Fail {
+            return Err(BundlerError::Parse(
+                "--ignore-preflight conflicts with --preflight".to_string(),
+            ));
+        }
+        Ok(PreflightPolicy::Warn)
+    } else {
+        Ok(args.preflight)
+    }
+}
+
+fn load_locked_metadata(
+    workdir: &Path,
+    manifest_path: Option<&Path>,
+    args: &BundleArgs,
+) -> Result<Metadata> {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("metadata");
+    cmd.arg("--format-version=1");
+    cmd.arg("--color=never");
+    cmd.arg("--locked");
+    if let Some(manifest_path) = manifest_path {
+        cmd.arg("--manifest-path");
+        cmd.arg(manifest_path);
+    }
+    append_feature_flags(
+        &mut cmd,
+        args.features.as_deref(),
+        args.all_features,
+        args.no_default_features,
+    );
+    cmd.current_dir(workdir);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(BundlerError::CommandFailure {
+            command: "cargo metadata --locked".to_string(),
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        });
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn ensure_path_deps_within_workspace(metadata: &Metadata) -> Result<()> {
+    let workspace_root = metadata.workspace_root.clone().into_std_path_buf();
+    for package in &metadata.packages {
+        if package.source.is_some() {
+            continue;
+        }
+        let manifest_path = package.manifest_path.clone().into_std_path_buf();
+        if !manifest_path.starts_with(&workspace_root) {
+            return Err(BundlerError::Parse(format!(
+                "path dependency outside workspace root: {} (workspace root: {})",
+                manifest_path.to_string_lossy(),
+                workspace_root.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_vendor_snapshot(
+    manifest_path: Option<&Path>,
+    args: &BundleArgs,
+) -> Result<VendorSnapshot> {
+    let temp_dir = TempDir::new()?;
+    let vendor_root = temp_dir.path().join("vendor");
+    fs::create_dir_all(&vendor_root)?;
+    let mut cmd = Command::new("cargo");
+    cmd.arg("vendor");
+    cmd.arg("vendor");
+    cmd.arg("--locked");
+    if let Some(manifest_path) = manifest_path {
+        cmd.arg("--manifest-path");
+        cmd.arg(manifest_path);
+    }
+    append_feature_flags(
+        &mut cmd,
+        args.features.as_deref(),
+        args.all_features,
+        args.no_default_features,
+    );
+    cmd.current_dir(temp_dir.path());
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(BundlerError::CommandFailure {
+            command: "cargo vendor --locked".to_string(),
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        });
+    }
+    let config = extract_vendor_config(&String::from_utf8_lossy(&output.stdout))?;
+    let tarball = archive_vendor_dir(&vendor_root)?;
+    let digest = sha256_hex(&tarball);
+    Ok(VendorSnapshot {
+        tarball,
+        digest,
+        config,
+    })
+}
+
+fn extract_vendor_config(stdout: &str) -> Result<String> {
+    let mut lines = Vec::new();
+    let mut capture = false;
+    for line in stdout.lines() {
+        if line.trim_start().starts_with("[source") {
+            capture = true;
+        }
+        if capture {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return Ok(default_vendor_config());
+    }
+    let mut config = lines.join("\n");
+    config.push('\n');
+    Ok(config)
+}
+
+fn default_vendor_config() -> String {
+    let mut config = String::new();
+    config.push_str("[source.crates-io]\n");
+    config.push_str("replace-with = \"vendored-sources\"\n\n");
+    config.push_str("[source.vendored-sources]\n");
+    config.push_str("directory = \"vendor\"\n");
+    config
+}
+
+fn archive_vendor_dir(path: &Path) -> Result<Vec<u8>> {
+    let encoder = Encoder::new(Vec::new(), 0)?;
+    let mut builder = Builder::new(encoder);
+    builder
+        .append_dir_all("vendor", path)
+        .map_err(|err| BundlerError::Parse(format!("failed to archive vendor dir: {err}")))?;
+    let encoder = builder
+        .into_inner()
+        .map_err(|err| BundlerError::Parse(format!("failed to finish archive: {err}")))?;
+    let compressed = encoder.finish()?;
+    Ok(compressed)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
 fn rustc_version() -> Result<String> {

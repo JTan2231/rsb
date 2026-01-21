@@ -85,6 +85,7 @@ impl Bundle {
     }
 
     pub fn validate_required(&self) -> Result<()> {
+        // Closed bundles add vendor/preflight sections; the base requirements stay the same.
         let required = ["meta.json", "Cargo.toml", "src.expanded.rs"];
         for name in required {
             if self.get(name).is_none() {

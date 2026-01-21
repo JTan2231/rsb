@@ -820,6 +820,7 @@ fn verify_asm(
         features: None,
         locked: false,
         frozen: false,
+        allow_network: false,
         keep_temp: false,
     };
     crate::compile::run(&compile_args)?;
